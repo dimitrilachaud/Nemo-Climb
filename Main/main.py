@@ -54,7 +54,8 @@ class Game:
         except pygame.error:
             pass
         pygame.display.set_caption("Nemo Climb")
-        self.screen = pygame.display.set_mode((self.WIDTH, self.HEIGHT))
+        self.screen = pygame.display.set_mode((self.WIDTH, self.HEIGHT), pygame.RESIZABLE)
+        self.canvas = pygame.Surface((self.WIDTH, self.HEIGHT))
         self.clock = pygame.time.Clock()
         self.running = True
         self.state = "character_select"
@@ -88,6 +89,7 @@ class Game:
         self.cheat_progress = 0
         self.cheat_last_input_ms = 0
         self.intro_timer = 0.0
+        self.jump_button_was_down = False
 
     @property
     def selected_character(self):
@@ -105,18 +107,27 @@ class Game:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
+            elif event.type == pygame.VIDEORESIZE:
+                self.screen = pygame.display.set_mode(
+                    (max(1, event.w), max(1, event.h)), pygame.RESIZABLE)
             elif self.state == "settings":
+                logical_event = self._to_logical_mouse_event(event)
                 (self.music_enabled, self.music_volume, self.sfx_enabled,
                  self.sfx_volume, close_settings) = self.ui_manager.handle_audio_settings_event(
-                    event, self.screen, self.music_enabled, self.music_volume,
+                    logical_event, self.canvas, self.music_enabled, self.music_volume,
                     self.sfx_enabled, self.sfx_volume)
                 self._apply_audio_settings()
                 if close_settings:
                     self.state = self.settings_return_state
                     if self.state == "playing":
                         self._start_background_music()
+            elif self.state == "help":
+                if event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_h):
+                    self.state = "character_select"
             elif self.state == "character_select":
-                if event.type == pygame.KEYDOWN and event.key == pygame.K_s:
+                if event.type == pygame.KEYDOWN and event.key == pygame.K_h:
+                    self.state = "help"
+                elif event.type == pygame.KEYDOWN and event.key == pygame.K_s:
                     self.settings_return_state = "character_select"
                     self.state = "settings"
                 else:
@@ -167,6 +178,7 @@ class Game:
                              self.selected_character)
         self.run_started_y = self.player.position.y
         self.score_manager.reset(self.run_started_y)
+        self.jump_button_was_down = False
         self.background.reset(self.difficulty_manager.get_background_zone(0))
         self.intro_timer = 0.0
         self.state = "intro_text"
@@ -205,6 +217,10 @@ class Game:
             self.cheat_progress = 0
 
     def update(self, dt):
+        if self.state != "playing":
+            keys = pygame.key.get_pressed()
+            self.jump_button_was_down = bool(
+                keys[pygame.K_SPACE] or keys[pygame.K_UP] or keys[pygame.K_w])
         if self.state == "character_select":
             self.selected_character.update_animation(dt, "idle")
             return
@@ -229,14 +245,25 @@ class Game:
         if self.state != "playing" or self.player is None:
             return
 
+        # Sync temporary abilities before processing this frame's jump input so
+        # expiration and collection state cannot lag behind the jump decision.
+        self.powerup_manager.update(dt, self.camera.offset_y)
+        self.player.set_double_jump_active(
+            self.powerup_manager.is_active("double_jump"))
+
         keys = pygame.key.get_pressed()
         self.player.handle_input(keys)
-        if not self.player.flying and (keys[pygame.K_SPACE] or keys[pygame.K_UP]):
+        jump_held = bool(keys[pygame.K_SPACE] or keys[pygame.K_UP] or
+                         keys[pygame.K_w])
+        jump_just_pressed = jump_held and not self.jump_button_was_down
+        self.jump_button_was_down = jump_held
+        # Keep auto-retrying while grounded so holding jump chains platform
+        # jumps, but require a fresh press for a midair jump.
+        if (not self.player.flying and jump_held and
+                (self.player.is_grounded or jump_just_pressed)):
             if self.player.jump():
                 self._play_effect("jump_sound")
 
-        self.powerup_manager.update(dt, self.camera.offset_y)
-        self.player.set_double_jump_active(self.powerup_manager.is_active("double_jump"))
         self.platform_manager.freeze_moving = self.powerup_manager.is_active("freeze")
         self.platform_manager.update(dt, self.player.position.y, self.camera.offset_y)
         self.powerup_manager.populate_platforms(self.platform_manager.platforms,
@@ -334,56 +361,91 @@ class Game:
             pygame.mixer.music.play(-1)
             self.music_started = True
 
+    def _to_logical_mouse_event(self, event):
+        if event.type not in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP,
+                              pygame.MOUSEMOTION):
+            return event
+        scale = min(self.screen.get_width() / self.WIDTH,
+                    self.screen.get_height() / self.HEIGHT)
+        offset_x = (self.screen.get_width() - self.WIDTH * scale) / 2
+        offset_y = (self.screen.get_height() - self.HEIGHT * scale) / 2
+        event_data = event.dict.copy()
+        if "pos" in event_data:
+            x, y = event_data["pos"]
+            event_data["pos"] = (round((x - offset_x) / scale),
+                                  round((y - offset_y) / scale))
+        if "rel" in event_data:
+            rel_x, rel_y = event_data["rel"]
+            event_data["rel"] = (round(rel_x / scale), round(rel_y / scale))
+        return pygame.event.Event(event.type, event_data)
+
+    def _present(self):
+        window_width, window_height = self.screen.get_size()
+        scale = min(window_width / self.WIDTH, window_height / self.HEIGHT)
+        scaled_size = (max(1, round(self.WIDTH * scale)),
+                       max(1, round(self.HEIGHT * scale)))
+        scaled_canvas = pygame.transform.smoothscale(self.canvas, scaled_size)
+        self.screen.fill((0, 0, 0))
+        self.screen.blit(scaled_canvas,
+                         ((window_width - scaled_size[0]) // 2,
+                          (window_height - scaled_size[1]) // 2))
+        pygame.display.flip()
+
     def draw(self):
+        if self.state == "help":
+            self.background.draw(self.canvas)
+            self.ui_manager.draw_help_screen(self.canvas)
+            self._present()
+            return
         if self.state == "settings":
-            self.background.draw(self.screen)
+            self.background.draw(self.canvas)
             self.ui_manager.draw_audio_settings(
-                self.screen, self.music_enabled, self.music_volume,
+                self.canvas, self.music_enabled, self.music_volume,
                 self.sfx_enabled, self.sfx_volume,
                 "RETURN TO PAUSE" if self.settings_return_state == "paused" else "BACK")
-            pygame.display.flip()
+            self._present()
             return
         if self.state == "intro_text":
-            self.ui_manager.draw_intro_text(self.screen)
-            pygame.display.flip()
+            self.ui_manager.draw_intro_text(self.canvas)
+            self._present()
             return
         if self.state == "intro_image":
             intro_image = self.asset_manager.get_background("intro")
-            self.screen.fill((0, 0, 0))
+            self.canvas.fill((0, 0, 0))
             if intro_image is not None:
-                self.screen.blit(intro_image, (0, 0))
-            pygame.display.flip()
+                self.canvas.blit(intro_image, (0, 0))
+            self._present()
             return
         if self.state == "intro_scroll":
             progress = min(1.0, self.intro_timer / self.INTRO_SCROLL_SECONDS)
-            self.background.draw_vertical_sequence(self.screen, self.INTRO_SCROLL_ZONES, progress)
-            pygame.display.flip()
+            self.background.draw_vertical_sequence(self.canvas, self.INTRO_SCROLL_ZONES, progress)
+            self._present()
             return
-        self.background.draw(self.screen)
+        self.background.draw(self.canvas)
         if self.state == "character_select":
-            self.ui_manager.draw_character_select(self.screen, self.characters,
+            self.ui_manager.draw_character_select(self.canvas, self.characters,
                                                   self.selected_character_index,
                                                   self.high_score_manager.high_score)
         else:
-            self.platform_manager.draw(self.screen, self.camera)
-            self.powerup_manager.draw(self.screen, self.camera)
-            self.hazard_manager.draw(self.screen, self.camera)
-            self.enemy_manager.draw(self.screen, self.camera)
+            self.platform_manager.draw(self.canvas, self.camera)
+            self.powerup_manager.draw(self.canvas, self.camera)
+            self.hazard_manager.draw(self.canvas, self.camera)
+            self.enemy_manager.draw(self.canvas, self.camera)
             if self.player:
-                self.player.draw(self.screen, self.camera)
-            self.ui_manager.draw_hud(self.screen, self.score_manager.get_score(),
+                self.player.draw(self.canvas, self.camera)
+            self.ui_manager.draw_hud(self.canvas, self.score_manager.get_score(),
                                      self.score_manager.highest_height,
                                      self.high_score_manager.high_score,
                                      self.difficulty_manager.get_zone_name(),
                                      self.player.flying if self.player else False,
                                      self.powerup_manager.active_icons())
             if self.state == "paused":
-                self.ui_manager.draw_pause_screen(self.screen)
+                self.ui_manager.draw_pause_screen(self.canvas)
             elif self.state == "game_over":
-                self.ui_manager.draw_game_over(self.screen, self.score_manager.get_score(),
+                self.ui_manager.draw_game_over(self.canvas, self.score_manager.get_score(),
                                                self.score_manager.highest_height,
                                                self.high_score_manager.high_score)
-        pygame.display.flip()
+        self._present()
 
 
 if __name__ == "__main__":
