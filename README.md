@@ -12,9 +12,11 @@ A vertical platform-jumping game built with **pygame-ce**. The checkpoint 2 syst
 ## Controls
 
 - **Left/Right arrows** or **A/D**: move
-- **Hold Space** or **Up arrow**: jump, and keep jumping when you land
+- **Hold Space** or **Up arrow** or **W**: jump, and keep jumping when you land
 - **Esc**: pause or resume
 - **R**: return to character selection from pause or game over
+- **H**: Help screen and instructions
+- **S**: Audio settings
 - **Q**: quit from character selection, gameplay, pause, or game over
 - **Enter** or **Space**: start with the selected character
 - **Developer cheat:** type **F-L-Y** during gameplay to toggle flight; use **W/S** or **Up/Down** for vertical movement and **A/D** or **Left/Right** horizontally
